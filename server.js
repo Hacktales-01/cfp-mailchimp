@@ -9,6 +9,10 @@
 // Render environment variables:
 //   MAILCHIMP_API_KEY      e.g.  abcd1234...-us21
 //   MAILCHIMP_AUDIENCE_ID  e.g.  a1b2c3d4e5
+//
+// Both landing pages post to /api/subscribe with a "country" field:
+//   Nigeria page (new.html)  -> country: "Nigeria" -> tags: cfp entry, Nigeria
+//   Canada page  (cad.html)  -> country: "Canada"  -> tags: cfp entry, Canada
 // Optional:
 //   ALLOWED_ORIGINS        comma-separated list of the exact site origins
 //                          allowed to call this API, e.g.
@@ -18,7 +22,10 @@
 const http = require('http');
 const crypto = require('crypto');
 
-const ALLOWED_TAGS = ['cfp entry', 'stemlab cybersecurity'];
+// Which site the lead came from -> which Mailchimp tag it gets.
+// Every lead ALSO gets the common 'cfp entry' tag so existing automations keep working.
+const COUNTRY_TAGS = { nigeria: 'Nigeria', canada: 'Canada' };
+const ALLOWED_TAGS = ['cfp entry', 'stemlab cybersecurity', 'Nigeria', 'Canada'];
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 
@@ -39,8 +46,13 @@ function sendJSON(res, status, obj, origin) {
   res.end(JSON.stringify(obj));
 }
 
-async function subscribe({ name, email, phone, tag }) {
-  const memberTag = ALLOWED_TAGS.includes(tag) ? tag : 'cfp entry';
+async function subscribe({ name, email, phone, tag, country }) {
+  // Country decides the tag: Nigeria -> 'Nigeria', Canada -> 'Canada'.
+  // Anything unrecognised defaults to Nigeria (the original site).
+  const countryKey = String(country || '').trim().toLowerCase();
+  const countryName = COUNTRY_TAGS[countryKey] || 'Nigeria';
+  const tags = ['cfp entry', countryName];
+  if (tag && ALLOWED_TAGS.includes(tag) && !tags.includes(tag)) tags.push(tag);
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return { status: 400, body: { ok: false, error: 'Invalid email' } };
@@ -62,8 +74,14 @@ async function subscribe({ name, email, phone, tag }) {
   // phone validators accept.  0803... -> +234803...,  234803... -> +234803...
   let phoneClean = (phone || '').replace(/[^\d+]/g, '');
   if (phoneClean.startsWith('00')) phoneClean = '+' + phoneClean.slice(2);
-  if (/^0\d{10}$/.test(phoneClean)) phoneClean = '+234' + phoneClean.slice(1);
-  else if (/^234\d{10}$/.test(phoneClean)) phoneClean = '+' + phoneClean;
+  if (countryName === 'Nigeria') {
+    if (/^0\d{10}$/.test(phoneClean)) phoneClean = '+234' + phoneClean.slice(1);
+    else if (/^234\d{10}$/.test(phoneClean)) phoneClean = '+' + phoneClean;
+  } else if (countryName === 'Canada') {
+    // 4165551234 -> +14165551234,  14165551234 -> +14165551234
+    if (/^\d{10}$/.test(phoneClean)) phoneClean = '+1' + phoneClean;
+    else if (/^1\d{10}$/.test(phoneClean)) phoneClean = '+' + phoneClean;
+  }
 
   // Helper: PUT the member with a given body, return {ok, data}
   async function put(body) {
@@ -80,15 +98,15 @@ async function subscribe({ name, email, phone, tag }) {
     await fetch(url + '/tags', {
       method: 'POST',
       headers: { 'Authorization': auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tags: [{ name: memberTag, status: 'active' }] })
+      body: JSON.stringify({ tags: tags.map(name => ({ name, status: 'active' })) })
     }).catch(err => console.warn('Tag call failed:', err.message));
   }
 
-  const base = { email_address: email, status_if_new: 'subscribed', tags: [memberTag] };
+  const base = { email_address: email, status_if_new: 'subscribed', tags };
 
   try {
     // Attempt 1: full record with name + phone
-    let res = await put({ ...base, merge_fields: { FNAME: name || '', MMERGE2: phone || '', COUNTRY: 'Nigeria' } });
+    let res = await put({ ...base, merge_fields: { FNAME: name || '', MMERGE2: phoneClean || phone || '', COUNTRY: countryName } });
 
     // Attempt 2: if rejected, log why and retry WITHOUT merge fields so the
     // lead + tag are never lost (fix the field in Mailchimp to keep the phone).
@@ -97,7 +115,7 @@ async function subscribe({ name, email, phone, tag }) {
       if (Array.isArray(res.data.errors)) {
         res.data.errors.forEach(e => console.error('  field:', e.field, '->', e.message));
       }
-      res = await put({ ...base, merge_fields: { COUNTRY: 'Nigeria' } });
+      res = await put({ ...base, merge_fields: { FNAME: name || '' } });
       if (res.ok) {
         await applyTag();
         console.warn('Saved WITHOUT merge fields (phone/name dropped). Fix the MMERGE2 field type in Mailchimp. Email:', email);
@@ -108,7 +126,7 @@ async function subscribe({ name, email, phone, tag }) {
     }
 
     await applyTag();
-    console.log('Subscribed:', email, '| tag:', memberTag);
+    console.log('Subscribed:', email, '| country:', countryName, '| tags:', tags.join(', '));
     return { status: 200, body: { ok: true } };
   } catch (err) {
     console.error('Mailchimp request failed:', err.message);
